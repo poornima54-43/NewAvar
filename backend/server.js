@@ -9,6 +9,10 @@ import chatsRouter from './routes/chats.js'
 import prescriptionRouter from './routes/prescriptions.js'
 import errorHandler from './middleware/errorHandler.js'
 
+// Import memory models to ensure they're registered
+import './models/UserMemory.js'
+import './models/ChatSession.js'
+
 // Use public DNS servers for Atlas SRV lookup if local DNS blocks SRV queries
 dns.setServers(['8.8.8.8', '8.8.4.4'])
 

@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from 'react'
 import useSpeechRecognition from '../hooks/useSpeechRecognition'
+import { useAvatarStore } from '../store/avatarStore'
 import PrescriptionUploadButton from './prescription/PrescriptionUploadButton'
 
 export default function ChatInput({ onSend, onTextChange, isLoading, isSpeaking, onUploadPrescription }) {
   const [value, setValue] = useState('')
   const { isListening, transcript, isSupported, toggle, setTranscript } = useSpeechRecognition()
+  const { setListening } = useAvatarStore()
 
   const handleSend = (textToSend = value) => {
     if (textToSend.trim() === '' || isLoading || isSpeaking) return
@@ -21,11 +23,13 @@ export default function ChatInput({ onSend, onTextChange, isLoading, isSpeaking,
   const handleMicClick = () => {
     if (isListening) {
       // Stop recording — auto-send will fire via the effect below
+      setListening(false)
       toggle()
     } else {
       // Start recording
       setTranscript('')
       setValue('')
+      setListening(true)
       toggle()
     }
   }

@@ -2,6 +2,7 @@ import express from 'express'
 import { getDb, ObjectId } from '../config/database.js'
 import { authenticate } from '../middleware/auth.js'
 import groqService from '../services/groqService.js'
+import sessionManager from '../services/sessionManager.js'
 
 const router = express.Router()
 const chats = () => getDb().collection('chats')
@@ -29,10 +30,120 @@ router.get('/personas', async (req, res) => {
   }
 })
 
-// Chat endpoint with Ollama phi3 integration
+/**
+ * Get memory context for current session
+ */
+router.get('/context', authenticate, async (req, res) => {
+  try {
+    const userId = getUserObjectId(req.user.userId)
+    const { sessionId } = req.query
+
+    if (!userId) {
+      return res.status(401).json({ error: 'User not authenticated' })
+    }
+
+    const context = await sessionManager.getContext(sessionId || null, { fullContext: true })
+
+    res.json({
+      sessionId: context.sessionId,
+      recentMessages: context.sessionContext?.recentMessages || [],
+      summary: context.sessionContext?.summary || '',
+      activeTopics: context.sessionContext?.activeTopics || [],
+      emotionalState: context.sessionContext?.emotionalState || { current: 'neutral' },
+      memorySummary: context.sessionContext?.userProfile || {},
+    })
+  } catch (error) {
+    console.error('[Context Route Error]', error.message)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+/**
+ * Get user's memory summary
+ */
+router.get('/memory', authenticate, async (req, res) => {
+  try {
+    const userId = getUserObjectId(req.user.userId)
+
+    if (!userId) {
+      return res.status(401).json({ error: 'User not authenticated' })
+    }
+
+    const memorySummary = await groqService.getMemorySummary(userId)
+
+    res.json({
+      memory: memorySummary || {
+        profile: {},
+        topInterests: [],
+        activeProjects: [],
+        activeGoals: [],
+        keyPreferences: [],
+      },
+    })
+  } catch (error) {
+    console.error('[Memory Route Error]', error.message)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+/**
+ * Get user's chat sessions
+ */
+router.get('/sessions', authenticate, async (req, res) => {
+  try {
+    const userId = getUserObjectId(req.user.userId)
+    const { limit = 10 } = req.query
+
+    if (!userId) {
+      return res.status(401).json({ error: 'User not authenticated' })
+    }
+
+    const sessions = await groqService.getUserSessions(userId, parseInt(limit))
+
+    res.json({ sessions })
+  } catch (error) {
+    console.error('[Sessions Route Error]', error.message)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+/**
+ * Get emotion guidance for avatar
+ */
+router.get('/emotion', authenticate, async (req, res) => {
+  try {
+    const { sessionId } = req.query
+
+    if (!sessionId) {
+      return res.status(400).json({ error: 'sessionId is required' })
+    }
+
+    const guidance = await groqService.getEmotionGuidance(sessionId)
+
+    res.json({
+      emotion: guidance.emotion,
+      intensity: guidance.intensity,
+      sessionEmotion: guidance.sessionEmotion,
+    })
+  } catch (error) {
+    console.error('[Emotion Route Error]', error.message)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// Chat endpoint with memory integration
 router.post('/chat', authenticate, async (req, res, next) => {
   try {
-    const { messages, system, chatId, persona, temperature = 0.3, maxTokens = 150 } = req.body
+    const {
+      messages,
+      system,
+      chatId,
+      persona,
+      sessionId,
+      temperature = 0.3,
+      maxTokens = 150,
+      useMemory = true,
+    } = req.body
 
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: 'messages array is required' })
@@ -46,18 +157,23 @@ router.post('/chat', authenticate, async (req, res, next) => {
       })
     }
 
-    // Generate response using Groq
+    const userId = getUserObjectId(req.user.userId)
+
+    // Generate response using Groq with memory
     const result = await groqService.generateChatResponse(messages, {
+      userId: userId?.toString(),
+      sessionId: sessionId,
       system: system || DEFAULT_SYSTEM,
       persona: persona,
       temperature: temperature,
       maxTokens: maxTokens,
-      stream: false
+      stream: false,
+      useMemory: useMemory && !!userId,
+      fullContext: true,
     })
 
     // Save message to database if chatId provided
     if (chatId) {
-      const userId = getUserObjectId(req.user.userId)
       const chatObjectId = getChatObjectId(chatId)
 
       if (userId && chatObjectId) {
@@ -86,6 +202,7 @@ router.post('/chat', authenticate, async (req, res, next) => {
       emotion: result.emotion,
       provider: result.provider,
       persona: result.persona,
+      sessionId: result.sessionId,
       usage: result.usage,
     })
   } catch (error) {
@@ -107,7 +224,16 @@ router.post('/chat', authenticate, async (req, res, next) => {
  */
 router.post('/chat/stream', authenticate, async (req, res, next) => {
   try {
-    const { messages, system, chatId, persona, temperature = 0.3, maxTokens = 150 } = req.body
+    const {
+      messages,
+      system,
+      chatId,
+      persona,
+      sessionId,
+      temperature = 0.3,
+      maxTokens = 150,
+      useMemory = true,
+    } = req.body
 
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: 'messages array is required' })
@@ -121,6 +247,8 @@ router.post('/chat/stream', authenticate, async (req, res, next) => {
       })
     }
 
+    const userId = getUserObjectId(req.user.userId)
+
     // Set up SSE headers
     res.setHeader('Content-Type', 'text/event-stream')
     res.setHeader('Cache-Control', 'no-cache')
@@ -128,24 +256,30 @@ router.post('/chat/stream', authenticate, async (req, res, next) => {
 
     let fullText = ''
     let emotion = 'neutral'
+    let currentSessionId = sessionId
 
-    // Stream the response
-    await groqService.generateChatResponseStream(messages, {
+    // Stream the response with memory
+    const result = await groqService.generateChatResponseStream(messages, {
+      userId: userId?.toString(),
+      sessionId: sessionId,
       system: system || DEFAULT_SYSTEM,
       persona: persona,
       temperature: temperature,
       maxTokens: maxTokens,
       stream: true,
+      useMemory: useMemory && !!userId,
+      fullContext: true,
       onChunk: (chunk, accumulated) => {
         fullText = accumulated
-        res.write(`data: ${JSON.stringify({ chunk, accumulated })}\n\n`)
+        res.write(`data: ${JSON.stringify({ chunk, accumulated })}
+
+`)
       }
     })
 
-    // Extract emotion from final text
-    const emotionMatch = fullText.match(/\[emotion:(\w+)\]/i)
-    emotion = emotionMatch ? emotionMatch[1].toLowerCase() : 'neutral'
-    const cleanText = fullText.replace(/\[emotion:\w+\]/gi, '').trim()
+    currentSessionId = result.sessionId
+    emotion = result.emotion || 'neutral'
+    const cleanText = result.reply
 
     // Send final message with metadata
     res.write(`data: ${JSON.stringify({
@@ -153,12 +287,14 @@ router.post('/chat/stream', authenticate, async (req, res, next) => {
       reply: cleanText,
       emotion: emotion,
       provider: 'groq',
-      persona: persona
-    })}\n\n`)
+      persona: persona,
+      sessionId: currentSessionId,
+    })}
+
+`)
 
     // Save to database if chatId provided
     if (chatId) {
-      const userId = getUserObjectId(req.user.userId)
       const chatObjectId = getChatObjectId(chatId)
 
       if (userId && chatObjectId) {
@@ -185,8 +321,56 @@ router.post('/chat/stream', authenticate, async (req, res, next) => {
     res.end()
   } catch (error) {
     console.error('[Chat Stream Error]', error.message)
-    res.write(`data: ${JSON.stringify({ error: error.message })}\n\n`)
+    res.write(`data: ${JSON.stringify({ error: error.message })}
+
+`)
     res.end()
+  }
+})
+
+/**
+ * End a session
+ */
+router.post('/session/end', authenticate, async (req, res) => {
+  try {
+    const { sessionId } = req.body
+
+    if (!sessionId) {
+      return res.status(400).json({ error: 'sessionId is required' })
+    }
+
+    const session = await groqService.endSession(sessionId)
+
+    res.json({
+      success: true,
+      session: {
+        sessionId: session?.sessionId,
+        status: session?.status,
+      },
+    })
+  } catch (error) {
+    console.error('[End Session Error]', error.message)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+/**
+ * Get session stats
+ */
+router.get('/session/:sessionId/stats', authenticate, async (req, res) => {
+  try {
+    const { sessionId } = req.params
+
+    const stats = await groqService.getSessionInfo(sessionId)
+
+    if (!stats) {
+      return res.status(404).json({ error: 'Session not found' })
+    }
+
+    res.json({ stats })
+  } catch (error) {
+    console.error('[Session Stats Error]', error.message)
+    res.status(500).json({ error: error.message })
   }
 })
 

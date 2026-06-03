@@ -77,8 +77,8 @@ function AvatarSVG({ skin, skinShade, hair, hairStyle, eye, lip, acc, expr, spea
         <ellipse cx="144" cy="96" rx="14" ry="20" fill={skinShade} />
 
         {/* Eyebrows */}
-        <path d={expression.browL} fill="none" stroke="#2C1A0E" strokeWidth="4" strokeLinecap="round" />
-        <path d={expression.browR} fill="none" stroke="#2C1A0E" strokeWidth="4" strokeLinecap="round" />
+        <path d={expression.browL || 'M55 70 Q67 64 75 68'} fill="none" stroke="#2C1A0E" strokeWidth="4" strokeLinecap="round" />
+        <path d={expression.browR || 'M105 68 Q113 64 125 70'} fill="none" stroke="#2C1A0E" strokeWidth="4" strokeLinecap="round" />
 
         {/* Eyes with drift */}
         <ellipse cx="62" cy="98" rx="12" ry={9 * eyeSY} fill="#fff" />
@@ -164,7 +164,7 @@ function AvatarSVG({ skin, skinShade, hair, hairStyle, eye, lip, acc, expr, spea
         ) : (
           /* Closed mouth - simple curved line */
           <path
-            d={expression.mouth}
+            d={expression.mouth || 'M72 126 Q90 134 108 126'}
             fill="none"
             stroke={lipColor}
             strokeWidth="3.5"

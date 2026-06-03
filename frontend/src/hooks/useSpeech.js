@@ -24,7 +24,7 @@ const EMOTION_VOICE_MODS = {
   reassured: { rateMod: 1.0, pitchMod: 1.05 },
 }
 
-export default function useSpeech(dispatch, avatarType = 'human', animationController = null) {
+export default function useSpeech(dispatch, avatarType = 'human') {
   const [voices, setVoices] = useState([])
   const [selectedVoice, setSelectedVoice] = useState(null)
   const [isSupported, setIsSupported] = useState(false)
@@ -47,7 +47,7 @@ export default function useSpeech(dispatch, avatarType = 'human', animationContr
     openAmountRef.current = lerpedValue
 
     let mouthValue = lerpedValue
-    if (isSpeakingRef.current && !animationController) {
+    if (isSpeakingRef.current) {
       const time = Date.now() / 1000
       const oscillation = Math.sin(time * 18) * 0.03 + Math.sin(time * 27) * 0.01 + (Math.random() * 0.005)
       mouthValue = Math.max(0, lerpedValue + oscillation)
@@ -55,20 +55,23 @@ export default function useSpeech(dispatch, avatarType = 'human', animationContr
 
     const isVisiblyOpen = mouthValue > 0.05
 
-    if (animationController && isVisiblyOpen) {
-      const vp = {
+    // Dispatch viseme params for proper lip sync
+    if (isVisiblyOpen) {
+      const visemeParams = {
         openAmount: mouthValue,
         width: 1 + mouthValue * 0.1,
         height: mouthValue * 0.9,
         roundness: 0,
       }
-      animationController.startVisemePlayback([{ viseme: 'A', startMs: 0, durationMs: 100 }])
+      dispatch({ type: 'SET_SPEAKING', payload: mouthValue })
+      dispatch({ type: 'SET_ANIMATED_PARAMS', payload: { interpMouthParams: visemeParams } })
     } else {
-      dispatch({ type: 'SET_SPEAKING', payload: isVisiblyOpen ? mouthValue : 0 })
+      dispatch({ type: 'SET_SPEAKING', payload: 0 })
+      dispatch({ type: 'SET_ANIMATED_PARAMS', payload: { interpMouthParams: null } })
     }
 
     animationRef.current = requestAnimationFrame(animate)
-  }, [dispatch, animationController])
+  }, [dispatch])
 
   useEffect(() => {
     animationRef.current = requestAnimationFrame(animate)
@@ -107,7 +110,9 @@ export default function useSpeech(dispatch, avatarType = 'human', animationContr
     openAmountRef.current = 0
     visemeTimelineRef.current = null
     if (partialCloseTimeoutRef.current) { clearTimeout(partialCloseTimeoutRef.current); partialCloseTimeoutRef.current = null }
-    if (animationController) animationController.stopVisemePlayback()
+    // Clear speaking state and mouth params
+    dispatch({ type: 'SET_SPEAKING', payload: 0 })
+    dispatch({ type: 'SET_ANIMATED_PARAMS', payload: { interpMouthParams: null } })
   }
 
   const speak = (text, { onStart, onEnd, avatarType: speakAvatarType, emotion, visemeTimeline: externalTimeline } = {}) => {
@@ -142,9 +147,9 @@ export default function useSpeech(dispatch, avatarType = 'human', animationContr
     utterance.onstart = () => {
       isSpeakingRef.current = true
       visemeStartRef.current = performance.now()
-      if (animationController && visemeTimelineRef.current) {
-        animationController.startVisemePlayback(visemeTimelineRef.current)
-      }
+      // Set initial mouth open state
+      dispatch({ type: 'SET_SPEAKING', payload: 0.5 })
+      dispatch({ type: 'SET_ANIMATED_PARAMS', payload: { interpMouthParams: { openAmount: 0.5, width: 1, height: 0.5, roundness: 0 } } })
       if (typeof onStart === 'function') onStart()
     }
 
@@ -152,40 +157,43 @@ export default function useSpeech(dispatch, avatarType = 'human', animationContr
       if (event.name === 'word') {
         const word = text.substring(event.charIndex, event.charIndex + event.charLength).toLowerCase()
 
+        let visemeParams = null
+
         if (visemeTimelineRef.current && visemeStartRef.current > 0) {
           // Find the word index to sync timeline
           const elapsed = performance.now() - visemeStartRef.current
           const { viseme } = getVisemeAtTime(visemeTimelineRef.current, elapsed)
           const vp = getVisemeParams(viseme)
           targetOpenRef.current = vp.openAmount
-
-          if (animationController) {
-            const nextVisemes = visemeTimelineRef.current.filter(
-              f => f.startMs > elapsed && f.viseme !== 'REST'
-            )
-            if (nextVisemes.length > 0) {
-              animationController.startVisemePlayback([
-                nextVisemes[0],
-                ...visemeTimelineRef.current.filter(f => f.startMs >= nextVisemes[0].startMs && f.viseme !== 'REST'),
-              ])
-            }
-          }
+          visemeParams = vp
         } else {
           // Fallback: vowel-based targeting
           let target = 0.6
-          if (/[oa]/.test(word)) target = 1.0
-          else if (/[eiu]/.test(word)) target = 0.8
-          else target = 0.5 + Math.random() * 0.2
+          let width = 1.0
+          let height = 0.6
+          if (/[oa]/.test(word)) { target = 1.0; width = 1.1; height = 0.9; }
+          else if (/[eiu]/.test(word)) { target = 0.8; width = 0.8; height = 0.5; }
+          else { target = 0.5 + Math.random() * 0.2; width = 0.9; height = 0.4; }
           targetOpenRef.current = target
+          visemeParams = { openAmount: target, width, height, roundness: 0 }
+        }
+
+        // Dispatch viseme params for lip sync
+        if (visemeParams) {
+          dispatch({ type: 'SET_ANIMATED_PARAMS', payload: { interpMouthParams: visemeParams } })
         }
 
         const closeDelay = 120 / utterance.rate
         if (partialCloseTimeoutRef.current) clearTimeout(partialCloseTimeoutRef.current)
         partialCloseTimeoutRef.current = setTimeout(() => {
-          if (isSpeakingRef.current) targetOpenRef.current = 0.1
+          if (isSpeakingRef.current) {
+            targetOpenRef.current = 0.1
+            dispatch({ type: 'SET_ANIMATED_PARAMS', payload: { interpMouthParams: { openAmount: 0.1, width: 1, height: 0.1, roundness: 0 } } })
+          }
         }, closeDelay)
       } else if (event.name === 'sentence') {
         targetOpenRef.current = 0.05
+        dispatch({ type: 'SET_ANIMATED_PARAMS', payload: { interpMouthParams: { openAmount: 0.05, width: 1, height: 0.05, roundness: 0 } } })
       }
     }
 
@@ -195,7 +203,8 @@ export default function useSpeech(dispatch, avatarType = 'human', animationContr
       openAmountRef.current = 0
       visemeTimelineRef.current = null
       if (partialCloseTimeoutRef.current) { clearTimeout(partialCloseTimeoutRef.current); partialCloseTimeoutRef.current = null }
-      if (animationController) animationController.stopVisemePlayback()
+      // Clear mouth params when speech ends
+      dispatch({ type: 'SET_ANIMATED_PARAMS', payload: { interpMouthParams: null } })
       if (typeof onEnd === 'function') onEnd()
       pendingOnEndRef.current = null
     }
@@ -208,6 +217,10 @@ export default function useSpeech(dispatch, avatarType = 'human', animationContr
       console.warn('Speech synthesis error:', error)
       isSpeakingRef.current = false
       targetOpenRef.current = 0
+      openAmountRef.current = 0
+      // Clear mouth params on error
+      dispatch({ type: 'SET_SPEAKING', payload: 0 })
+      dispatch({ type: 'SET_ANIMATED_PARAMS', payload: { interpMouthParams: null } })
       if (typeof onEnd === 'function') onEnd()
       pendingOnEndRef.current = null
     }

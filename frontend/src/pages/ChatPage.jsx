@@ -7,6 +7,8 @@ import useSpeech from '../hooks/useSpeech'
 import useAvatarBlink from '../hooks/useAvatarBlink'
 import useAvatarEmotion from '../hooks/useAvatarEmotion'
 import detectSentiment, { getSentimentLabel } from '../utils/sentiment'
+import { useAvatarStore } from '../store/avatarStore'
+import { Avatar } from '../components/avatar'
 import AvatarSVG from '../components/AvatarSVG'
 import CatAvatar from '../components/CatAvatar'
 import SpongeAvatar from '../components/SpongeAvatar'
@@ -105,6 +107,34 @@ export default function ChatPage() {
     document.documentElement.setAttribute('data-theme', state.theme)
   }, [state.theme])
 
+  // Get avatar store actions
+  const { setEmotion: setAvatarEmotion, setPrescriptionMode, setVisemeParams, setSpeaking: setAvatarSpeaking } = useAvatarStore()
+
+  // Sync interpolated mouth params and speaking state from reducer to Zustand store for lip sync
+  useEffect(() => {
+    const isSpeaking = !!state.speaking
+    setAvatarSpeaking(isSpeaking, state.interpMouthParams)
+  }, [state.speaking, state.interpMouthParams, setAvatarSpeaking])
+
+  // Handle prescription upload state changes
+  useEffect(() => {
+    if (uploadState === 'uploading') {
+      setPrescriptionMode(true, null)
+    } else if (uploadState === 'ready' && activePrescription) {
+      const confidence = activePrescription.confidence || activePrescription.analysis?.confidence || 0.8
+      setPrescriptionMode(true, confidence)
+      // After prescription analysis, set emotion based on confidence
+      setTimeout(() => {
+        setPrescriptionMode(false, confidence)
+        if (confidence < 0.7) {
+          setAvatarEmotion('warning', 'prescription', 0.7)
+        } else {
+          setAvatarEmotion('happy', 'prescription', 0.8)
+        }
+      }, 2000)
+    }
+  }, [uploadState, activePrescription, setPrescriptionMode, setAvatarEmotion])
+
   const handleStart = useCallback(() => {
     setHasStarted(true)
     if (!isSupported || greetedRef.current) return
@@ -112,16 +142,18 @@ export default function ChatPage() {
     const GREETING = `Hi ${user?.name || 'there'}! I am Ava, your AI avatar assistant. How can I help you today?`
     dispatch({ type: 'SET_BUBBLE', payload: GREETING })
     dispatch({ type: 'SET_EXPR', payload: 'happy' })
+    setAvatarEmotion('happy', 'ai', 0.7)
     speak(GREETING, {
       onEnd: () => {
         dispatch({ type: 'SET_EXPR', payload: 'neutral' })
         dispatch({ type: 'SET_STATUS', payload: 'Ready' })
+        setAvatarEmotion('idle', 'ai', 0)
         setTimeout(() => {
           dispatch({ type: 'SET_BUBBLE', payload: 'Ask me anything — I am listening!' })
         }, 2000)
       },
     })
-  }, [isSupported, speak, user])
+  }, [isSupported, speak, user, setAvatarEmotion])
 
   const createNewChat = async () => {
     if (!token) return
@@ -178,26 +210,41 @@ export default function ChatPage() {
     dispatch({ type: 'SET_STATUS', payload: 'Thinking...' })
     dispatch({ type: 'SET_BUBBLE', payload: '...' })
     dispatch({ type: 'SET_ERROR', payload: null })
+    setAvatarEmotion('thinking', 'ai', 0.8)
 
     try {
       const prescriptionContextStr = activePrescription ? JSON.stringify(activePrescription) : ''
       const data = await ask(text, currentChatId, prescriptionContextStr)
       const reply = data.reply
       const sentiment = data.emotion || detectSentiment(reply)
-      
-      dispatch({ type: 'ADD_MESSAGE', payload: { role: 'assistant', content: reply } })
+
+      // Store emotion in message metadata
+      const messageWithEmotion = {
+        role: 'assistant',
+        content: reply,
+        emotion: sentiment,
+      }
+
+      dispatch({ type: 'ADD_MESSAGE', payload: messageWithEmotion })
       dispatch({ type: 'SET_BUBBLE', payload: reply })
       dispatch({ type: 'SET_STATUS', payload: `${getSentimentLabel(reply)} (${data.provider || 'AI'})` })
       dispatch({ type: 'SET_LOADING', payload: false })
       dispatch({ type: 'SET_EXPR', payload: sentiment })
+      setAvatarEmotion(sentiment, 'ai', 0.7)
 
       if (isSupported) {
         speak(reply, {
           emotion: sentiment,
-          onStart: () => {},
+          onStart: () => {
+            dispatch({ type: 'SET_SPEAKING', payload: 0.5 })
+            setAvatarEmotion('speaking', 'ai', 0.6)
+          },
           onEnd: () => {
+            dispatch({ type: 'SET_SPEAKING', payload: 0 })
+            dispatch({ type: 'SET_ANIMATED_PARAMS', payload: { interpMouthParams: null } })
             dispatch({ type: 'SET_EXPR', payload: 'neutral' })
             dispatch({ type: 'SET_STATUS', payload: 'Ready' })
+            setAvatarEmotion('idle', 'ai', 0)
           },
         })
       }
@@ -205,6 +252,7 @@ export default function ChatPage() {
       console.error('Error sending message:', error)
       dispatch({ type: 'SET_EXPR', payload: 'sad' })
       dispatch({ type: 'SET_LOADING', payload: false })
+      setAvatarEmotion('sad', 'ai', 0.8)
 
       let errorMessage = 'Oops, something went wrong. Please try again.'
       let statusMessage = 'Error'
@@ -230,9 +278,10 @@ export default function ChatPage() {
         dispatch({ type: 'SET_EXPR', payload: 'neutral' })
         dispatch({ type: 'SET_STATUS', payload: 'Ready' })
         dispatch({ type: 'SET_ERROR', payload: null })
+        setAvatarEmotion('idle', 'ai', 0)
       }, 2000)
     }
-  }, [ask, speak, isSupported, currentChatId])
+  }, [ask, speak, isSupported, currentChatId, activePrescription, setAvatarEmotion])
 
   const avatarProps = {
     skin: state.skin,
@@ -762,6 +811,7 @@ function ChatView({
 }) {
   const activeEmotion = heldEmotion || state.expr
   const [isPrescriptionOpen, setIsPrescriptionOpen] = useState(false)
+  const avatarStore = useAvatarStore()
 
   useEffect(() => {
     if (!activePrescription) {
@@ -790,7 +840,20 @@ function ChatView({
               className={`avatar-wrapper${activeEmotion && activeEmotion !== 'neutral' ? ` avatar--${activeEmotion}` : ''}`}
               onClick={() => dispatch({ type: 'TOGGLE_CUSTOMIZE', payload: true })}
             >
-              {state.avatarType === 'cat' ? (
+              {state.avatarType === 'human' ? (
+                // Use the new Avatar Emotion System for human avatars
+                <Avatar
+                  skin={state.skin}
+                  skinShade={state.skinShade}
+                  hair={state.hair}
+                  eye={state.eye}
+                  lip={state.lip}
+                  acc={state.acc}
+                  hairStyle={state.hairStyle}
+                  width={180}
+                  height={200}
+                />
+              ) : state.avatarType === 'cat' ? (
                 <CatAvatar speaking={state.speaking} expr={state.expr} blinking={state.blinking} />
               ) : state.avatarType === 'spongebob' ? (
                 <SpongeAvatar speaking={state.speaking} expr={state.expr} />

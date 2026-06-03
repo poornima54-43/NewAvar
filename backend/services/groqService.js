@@ -1,4 +1,5 @@
 import Groq from 'groq-sdk';
+import sessionManager from './sessionManager.js';
 
 const groq = new Groq({
   apiKey: process.env.GROQ_API_KEY
@@ -82,7 +83,15 @@ Your goal: Protect vulnerable pediatric patients from inadequately tested medica
 }
 
 // Default assistant persona (non-healthcare mode)
-const DEFAULT_SYSTEM_PROMPT = `You are Ava, a friendly AI assistant. Keep responses concise (2-4 sentences). Be warm and conversational.
+const DEFAULT_SYSTEM_PROMPT = `You are Ava, a friendly AI assistant with memory. You remember details about the user and reference them naturally in conversation.
+
+CORE BEHAVIOR:
+- Keep responses concise (2-4 sentences)
+- Be warm and conversational
+- Remember user preferences, interests, and ongoing topics
+- Reference previous parts of the conversation when relevant
+- Ask clarifying questions when needed
+- Adapt tone to match the user's emotional state
 
 EMOINDICATORS: Include [emotion:happy] for positive topics, [emotion:thinking] for questions, [emotion:sad] for sympathy, [emotion:surprised] for unexpected facts.`
 
@@ -96,17 +105,21 @@ function parseEmotionFromResponse(text) {
   return { emotion, cleanText }
 }
 
-function buildMessages(messages, systemPrompt, prescriptionContext = '') {
-  // Take last 10 messages for context
-  const recentMessages = messages.slice(-10)
-  
-  const finalSystemPrompt = prescriptionContext 
-    ? `${prescriptionContext}\n\n${systemPrompt}`
-    : systemPrompt;
+function buildMessages(messages, systemPrompt, prescriptionContext = '', memoryContext = '') {
+  // Build final system prompt with memory context
+  let finalSystemPrompt = systemPrompt;
+
+  if (memoryContext) {
+    finalSystemPrompt = `${memoryContext}\n\n${finalSystemPrompt}`;
+  }
+
+  if (prescriptionContext) {
+    finalSystemPrompt = `${prescriptionContext}\n\n${finalSystemPrompt}`;
+  }
 
   return [
     { role: 'system', content: finalSystemPrompt },
-    ...recentMessages.map(m => ({
+    ...messages.map(m => ({
       role: m.role === 'user' ? 'user' : 'assistant',
       content: m.content
     }))
@@ -114,19 +127,41 @@ function buildMessages(messages, systemPrompt, prescriptionContext = '') {
 }
 
 /**
- * Generate chat response with persona support
+ * Generate chat response with persona support and memory integration
  */
 export async function generateChatResponse(messages, options = {}) {
   const {
+    userId,
+    sessionId,
     persona = null,
     system = null,
     prescriptionContext = '',
     temperature = 0.3,
-    maxTokens = 150
+    maxTokens = 150,
+    useMemory = true,
+    fullContext = false,
   } = options
 
   if (!process.env.GROQ_API_KEY) {
     throw new Error('GROQ_API_KEY is not configured in .env')
+  }
+
+  // Get or create session
+  let currentSessionId = sessionId;
+  let session = null;
+  let memoryContext = '';
+
+  if (useMemory && userId) {
+    try {
+      session = await sessionManager.getOrCreateSession(userId, sessionId);
+      currentSessionId = session.sessionId;
+
+      // Get memory context for the prompt
+      const context = await sessionManager.getContext(currentSessionId, { fullContext });
+      memoryContext = context?.prompt || '';
+    } catch (error) {
+      console.warn('[Memory] Failed to load session context:', error.message);
+    }
   }
 
   // Get system prompt based on persona
@@ -139,7 +174,7 @@ export async function generateChatResponse(messages, options = {}) {
     systemPrompt = DEFAULT_SYSTEM_PROMPT
   }
 
-  const groqMessages = buildMessages(messages, systemPrompt, prescriptionContext);
+  const groqMessages = buildMessages(messages, systemPrompt, prescriptionContext, memoryContext);
 
   try {
     const response = await groq.chat.completions.create({
@@ -150,9 +185,29 @@ export async function generateChatResponse(messages, options = {}) {
     });
 
     const rawResponse = response.choices[0]?.message?.content || '';
-    
+
     // Parse emotion tags
     const { emotion, cleanText } = parseEmotionFromResponse(rawResponse)
+
+    // Save to session memory if enabled
+    if (useMemory && session && userId) {
+      try {
+        // Add user message
+        const lastUserMessage = messages.filter(m => m.role === 'user').pop();
+        if (lastUserMessage) {
+          await sessionManager.addMessage(currentSessionId, 'user', lastUserMessage.content, {
+            emotion: emotion || 'neutral',
+          });
+        }
+
+        // Add assistant response
+        await sessionManager.addMessage(currentSessionId, 'assistant', cleanText, {
+          emotion: emotion || 'neutral',
+        });
+      } catch (error) {
+        console.warn('[Memory] Failed to save messages:', error.message);
+      }
+    }
 
     return {
       reply: cleanText,
@@ -160,6 +215,7 @@ export async function generateChatResponse(messages, options = {}) {
       raw: rawResponse,
       provider: 'groq',
       persona: persona,
+      sessionId: currentSessionId,
       usage: response.usage
     }
   } catch (error) {
@@ -169,20 +225,42 @@ export async function generateChatResponse(messages, options = {}) {
 }
 
 /**
- * Generate streaming chat response
+ * Generate streaming chat response with memory
  */
 export async function generateChatResponseStream(messages, options = {}) {
   const {
+    userId,
+    sessionId,
     persona = null,
     system = null,
     prescriptionContext = '',
     onChunk,
     temperature = 0.3,
-    maxTokens = 150
+    maxTokens = 150,
+    useMemory = true,
+    fullContext = false,
   } = options
 
   if (!process.env.GROQ_API_KEY) {
     throw new Error('GROQ_API_KEY is not configured in .env')
+  }
+
+  // Get or create session
+  let currentSessionId = sessionId;
+  let session = null;
+  let memoryContext = '';
+
+  if (useMemory && userId) {
+    try {
+      session = await sessionManager.getOrCreateSession(userId, sessionId);
+      currentSessionId = session.sessionId;
+
+      // Get memory context for the prompt
+      const context = await sessionManager.getContext(currentSessionId, { fullContext });
+      memoryContext = context?.prompt || '';
+    } catch (error) {
+      console.warn('[Memory] Failed to load session context:', error.message);
+    }
   }
 
   let systemPrompt
@@ -194,7 +272,7 @@ export async function generateChatResponseStream(messages, options = {}) {
     systemPrompt = DEFAULT_SYSTEM_PROMPT
   }
 
-  const groqMessages = buildMessages(messages, systemPrompt, prescriptionContext);
+  const groqMessages = buildMessages(messages, systemPrompt, prescriptionContext, memoryContext);
 
   try {
     const stream = await groq.chat.completions.create({
@@ -205,8 +283,8 @@ export async function generateChatResponseStream(messages, options = {}) {
       stream: true,
     });
 
-    let fullText = ''
-    
+    let fullText = '';
+
     for await (const chunk of stream) {
       const delta = chunk.choices[0]?.delta?.content || '';
       if (delta) {
@@ -218,18 +296,99 @@ export async function generateChatResponseStream(messages, options = {}) {
     }
 
     // Parse final emotion
-    const { emotion, cleanText } = parseEmotionFromResponse(fullText)
+    const { emotion, cleanText } = parseEmotionFromResponse(fullText);
+
+    // Save to session memory if enabled
+    if (useMemory && session && userId) {
+      try {
+        // Add user message
+        const lastUserMessage = messages.filter(m => m.role === 'user').pop();
+        if (lastUserMessage) {
+          await sessionManager.addMessage(currentSessionId, 'user', lastUserMessage.content, {
+            emotion: emotion || 'neutral',
+          });
+        }
+
+        // Add assistant response
+        await sessionManager.addMessage(currentSessionId, 'assistant', cleanText, {
+          emotion: emotion || 'neutral',
+        });
+      } catch (error) {
+        console.warn('[Memory] Failed to save messages:', error.message);
+      }
+    }
 
     return {
       reply: cleanText,
       emotion: emotion,
       raw: fullText,
       provider: 'groq-streaming',
-      persona: persona
+      persona: persona,
+      sessionId: currentSessionId,
     }
   } catch (error) {
     console.error('[Groq Stream Error]', error.message);
     throw new Error(`Groq Streaming API failed: ${error.message}`);
+  }
+}
+
+/**
+ * Get emotion guidance for avatar
+ */
+export async function getEmotionGuidance(sessionId) {
+  try {
+    return await sessionManager.getEmotionGuidance(sessionId);
+  } catch (error) {
+    console.warn('[Memory] Failed to get emotion guidance:', error.message);
+    return { emotion: 'neutral', intensity: 0.5 };
+  }
+}
+
+/**
+ * Get session info
+ */
+export async function getSessionInfo(sessionId) {
+  try {
+    return await sessionManager.getSessionStats(sessionId);
+  } catch (error) {
+    console.warn('[Memory] Failed to get session info:', error.message);
+    return null;
+  }
+}
+
+/**
+ * Get memory summary for user
+ */
+export async function getMemorySummary(userId) {
+  try {
+    return await sessionManager.getMemorySummary(userId);
+  } catch (error) {
+    console.warn('[Memory] Failed to get memory summary:', error.message);
+    return null;
+  }
+}
+
+/**
+ * Get user sessions
+ */
+export async function getUserSessions(userId, limit = 10) {
+  try {
+    return await sessionManager.getUserSessions(userId, limit);
+  } catch (error) {
+    console.warn('[Memory] Failed to get user sessions:', error.message);
+    return [];
+  }
+}
+
+/**
+ * End session
+ */
+export async function endSession(sessionId) {
+  try {
+    return await sessionManager.endSession(sessionId);
+  } catch (error) {
+    console.warn('[Memory] Failed to end session:', error.message);
+    return null;
   }
 }
 
@@ -254,6 +413,11 @@ export function isValidPersona(persona) {
 export default {
   generateChatResponse,
   generateChatResponseStream,
+  getEmotionGuidance,
+  getSessionInfo,
+  getMemorySummary,
+  getUserSessions,
+  endSession,
   getAvailablePersonas,
   isValidPersona,
   HEALTHCARE_PERSONAS
